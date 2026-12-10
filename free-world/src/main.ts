@@ -1,233 +1,195 @@
 import "./style.css"
-import { applyTool, createSimulation, dayBrightness, recount, stepSimulation } from "./world/simulation"
-import {
-  createTerrainBitmap,
-  renderFrame,
-  screenToWorld,
-  type Camera,
-} from "./world/render"
-import type { Tool } from "./world/types"
-
-const WORLD_W = 160
-const WORLD_H = 100
-
-const TOOLS: { id: Tool; label: string }[] = [
-  { id: "observe", label: "Observe" },
-  { id: "seed", label: "Seed" },
-  { id: "rain", label: "Rain" },
-  { id: "warm", label: "Warm" },
-  { id: "cool", label: "Cool" },
-  { id: "grazer", label: "Grazer" },
-  { id: "hunter", label: "Hunter" },
-]
+import * as THREE from "three"
+import { RGBELoader } from "three/addons/loaders/RGBELoader.js"
+import { createHeightField, findSpawn, sampleHeight } from "./world/heightmap"
+import { createTerrainMesh } from "./world/terrainMesh"
+import { createEnvironment } from "./world/environment"
+import { scatterFoliage } from "./world/foliage"
+import { createFauna, updateFauna } from "./world/fauna"
+import { Player } from "./player"
 
 const app = document.querySelector<HTMLDivElement>("#app")!
 
 app.innerHTML = `
-  <div class="shell">
-    <canvas id="world" aria-label="Free World simulation"></canvas>
-    <div class="brand">
-      <h1>Free World</h1>
-      <p>A living planet that runs on its own. Drag to wander, scroll to zoom, and nudge weather or life when you want.</p>
-    </div>
-    <div class="hint" id="hint">Drag to explore · Scroll to zoom</div>
+  <div class="shell" id="shell">
+    <canvas id="view"></canvas>
+    <div class="crosshair" aria-hidden="true"></div>
     <div class="hud">
-      <div class="panel clock">
+      <div class="panel">
         <div class="label">Local time</div>
-        <div class="time" id="clock">12:00</div>
-        <div class="meta" id="stats">Life waking up…</div>
+        <div class="time" id="clock">06:30</div>
+        <div class="meta" id="stats">Loading atmosphere…</div>
       </div>
-      <div class="panel tools" id="tools"></div>
-      <div class="panel transport" id="transport"></div>
+    </div>
+    <div class="top-hint" id="hint">WASD move · Mouse look · Shift sprint · Esc release</div>
+    <div class="loader" id="loader">
+      <div class="loader-card">
+        <h2>Free World</h2>
+        <p>Building terrain, light, and ocean…</p>
+        <div class="bar"><span></span></div>
+      </div>
     </div>
     <div class="splash" id="splash">
-      <div class="splash-card">
-        <h2>Free World</h2>
-        <p>Watch biomes breathe, herds wander, and night fall. You are a visitor with a few gentle tools — not a god with a checklist.</p>
-        <button type="button" id="enter">Enter the world</button>
+      <div class="splash-inner">
+        <h1>Free World</h1>
+        <p>Step into a first-person living planet — mountains, shore, forest, and sky rendered for immersion. Click to look around; walk wherever the land lets you.</p>
+        <div class="actions">
+          <button type="button" class="primary" id="enter">Enter first person</button>
+          <button type="button" class="ghost" id="newWorld">New world</button>
+        </div>
       </div>
     </div>
   </div>
 `
 
-const canvas = document.querySelector<HTMLCanvasElement>("#world")!
-const ctx = canvas.getContext("2d")!
-const toolsEl = document.querySelector<HTMLDivElement>("#tools")!
-const transportEl = document.querySelector<HTMLDivElement>("#transport")!
-const clockEl = document.querySelector<HTMLDivElement>("#clock")!
-const statsEl = document.querySelector<HTMLDivElement>("#stats")!
-const hintEl = document.querySelector<HTMLDivElement>("#hint")!
+const shell = document.querySelector<HTMLDivElement>("#shell")!
+const canvas = document.querySelector<HTMLCanvasElement>("#view")!
+const loaderEl = document.querySelector<HTMLDivElement>("#loader")!
 const splashEl = document.querySelector<HTMLDivElement>("#splash")!
 const enterBtn = document.querySelector<HTMLButtonElement>("#enter")!
+const newWorldBtn = document.querySelector<HTMLButtonElement>("#newWorld")!
+const clockEl = document.querySelector<HTMLDivElement>("#clock")!
+const statsEl = document.querySelector<HTMLDivElement>("#stats")!
 
-let seed = (Math.random() * 1e9) | 0
-let state = createSimulation({ width: WORLD_W, height: WORLD_H, seed })
-let tool: Tool = "observe"
-let started = false
+const renderer = new THREE.WebGLRenderer({
+  canvas,
+  antialias: true,
+  powerPreference: "high-performance",
+})
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+renderer.setSize(window.innerWidth, window.innerHeight)
+renderer.outputColorSpace = THREE.SRGBColorSpace
 
-const camera: Camera = {
-  x: WORLD_W / 2,
-  y: WORLD_H / 2,
-  zoom: 8,
+const scene = new THREE.Scene()
+const camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.08, 4000)
+const player = new Player(camera, document.body)
+
+let field = createHeightField()
+let terrainMat: THREE.ShaderMaterial | null = null
+let env: ReturnType<typeof createEnvironment> | null = null
+let animals: ReturnType<typeof createFauna> = []
+let worldRoot = new THREE.Group()
+scene.add(worldRoot)
+
+let timeOfDay = 7.2
+let daySpeed = 0.35 // hours per real second (accelerated)
+let elapsed = 0
+let ready = false
+
+function disposeObject(root: THREE.Object3D) {
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh
+    if (mesh.isMesh) {
+      mesh.geometry?.dispose()
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+      for (const mat of mats) mat?.dispose?.()
+    }
+  })
 }
 
-const terrainCanvas = document.createElement("canvas")
-terrainCanvas.width = WORLD_W
-terrainCanvas.height = WORLD_H
-const terrainCtx = terrainCanvas.getContext("2d")!
-let terrainImage = createTerrainBitmap(state, WORLD_W, WORLD_H)
-terrainCtx.putImageData(terrainImage, 0, 0)
-let terrainDirtyTimer = 0
-
-function rebuildWorld(nextSeed = (Math.random() * 1e9) | 0) {
-  seed = nextSeed
-  state = createSimulation({ width: WORLD_W, height: WORLD_H, seed })
-  terrainImage = createTerrainBitmap(state, WORLD_W, WORLD_H)
-  terrainCtx.putImageData(terrainImage, 0, 0)
-  camera.x = WORLD_W / 2
-  camera.y = WORLD_H / 2
-  camera.zoom = fitZoom(1.12)
+function configureTexture(tex: THREE.Texture, color = true) {
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping
+  tex.anisotropy = renderer.capabilities.getMaxAnisotropy()
+  if (color) tex.colorSpace = THREE.SRGBColorSpace
+  tex.needsUpdate = true
+  return tex
 }
 
-function fitZoom(fill = 1.08) {
-  return Math.max(canvas.width / WORLD_W, canvas.height / WORLD_H) * fill
+async function loadTextures() {
+  const loader = new THREE.TextureLoader()
+  const [
+    grass,
+    grassNor,
+    rock,
+    rockNor,
+    sand,
+    sandNor,
+    snow,
+    waterNormals,
+    bark,
+    leaves,
+  ] = await Promise.all([
+    loader.loadAsync("/textures/grass_diff.jpg"),
+    loader.loadAsync("/textures/grass_nor.jpg"),
+    loader.loadAsync("/textures/rock_diff.jpg"),
+    loader.loadAsync("/textures/rock_nor.jpg"),
+    loader.loadAsync("/textures/sand_diff.jpg"),
+    loader.loadAsync("/textures/sand_nor.jpg"),
+    loader.loadAsync("/textures/snow_diff.jpg"),
+    loader.loadAsync("/textures/waternormals.jpg"),
+    loader.loadAsync("/textures/bark_diff.jpg"),
+    loader.loadAsync("/textures/leaves_diff.jpg"),
+  ])
+
+  configureTexture(grass, true)
+  configureTexture(grassNor, false)
+  configureTexture(rock, true)
+  configureTexture(rockNor, false)
+  configureTexture(sand, true)
+  configureTexture(sandNor, false)
+  configureTexture(snow, true)
+  configureTexture(waterNormals, false)
+  configureTexture(bark, true)
+  configureTexture(leaves, true)
+
+  return { grass, grassNor, rock, rockNor, sand, sandNor, snow, waterNormals, bark, leaves }
 }
 
-function resize() {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2)
-  canvas.width = Math.floor(window.innerWidth * dpr)
-  canvas.height = Math.floor(window.innerHeight * dpr)
-  camera.zoom = Math.max(camera.zoom, fitZoom(0.95))
+let textures: Awaited<ReturnType<typeof loadTextures>> | null = null
+
+async function loadEnvMap() {
+  try {
+    const rgbe = await new RGBELoader().loadAsync("/env/sky.hdr")
+    rgbe.mapping = THREE.EquirectangularReflectionMapping
+    const pmrem = new THREE.PMREMGenerator(renderer)
+    const envMap = pmrem.fromEquirectangular(rgbe).texture
+    scene.environment = envMap
+    rgbe.dispose()
+    pmrem.dispose()
+  } catch {
+    // Sky shader still carries the look if HDR fails
+  }
 }
 
-resize()
-window.addEventListener("resize", resize)
+async function buildWorld(seed?: number) {
+  ready = false
+  loaderEl.classList.remove("hide")
+  splashEl.classList.remove("hide")
+  shell.classList.remove("playing")
+  if (player.controls.isLocked) player.controls.unlock()
 
-toolsEl.innerHTML = TOOLS.map(
-  (t) => `<button type="button" data-tool="${t.id}" ${t.id === tool ? "class=\"active\"" : ""}>${t.label}</button>`,
-).join("")
+  disposeObject(worldRoot)
+  while (worldRoot.children.length) worldRoot.remove(worldRoot.children[0])
 
-transportEl.innerHTML = `
-  <button type="button" data-act="pause">Pause</button>
-  <button type="button" data-act="speed">1×</button>
-  <button type="button" data-act="new">New world</button>
-`
-
-const toolHints: Record<Tool, string> = {
-  observe: "Drag to explore · Scroll to zoom",
-  seed: "Click land to grow green cover",
-  rain: "Click to soak a region",
-  warm: "Click to raise temperature",
-  cool: "Click to cool a region",
-  grazer: "Click land to release a grazer",
-  hunter: "Click land to release a hunter",
-}
-
-function setTool(next: Tool) {
-  tool = next
-  for (const btn of toolsEl.querySelectorAll("button")) {
-    btn.classList.toggle("active", btn.getAttribute("data-tool") === tool)
-  }
-  hintEl.textContent = toolHints[tool]
-  canvas.classList.toggle("tool-active", tool !== "observe")
-}
-
-toolsEl.addEventListener("click", (e) => {
-  const btn = (e.target as HTMLElement).closest("button")
-  if (!btn) return
-  const id = btn.getAttribute("data-tool") as Tool | null
-  if (id) setTool(id)
-})
-
-transportEl.addEventListener("click", (e) => {
-  const btn = (e.target as HTMLElement).closest("button")
-  if (!btn) return
-  const act = btn.getAttribute("data-act")
-  if (act === "pause") {
-    state.paused = !state.paused
-    btn.textContent = state.paused ? "Resume" : "Pause"
-  }
-  if (act === "speed") {
-    state.speed = state.speed === 1 ? 2 : state.speed === 2 ? 4 : 1
-    btn.textContent = `${state.speed}×`
-  }
-  if (act === "new") rebuildWorld()
-})
-
-enterBtn.addEventListener("click", () => {
-  started = true
-  splashEl.classList.add("hide")
-})
-
-let panning = false
-let lastX = 0
-let lastY = 0
-let painting = false
-
-canvas.addEventListener("pointerdown", (e) => {
-  if (!started) return
-  canvas.setPointerCapture(e.pointerId)
-  lastX = e.clientX
-  lastY = e.clientY
-
-  if (tool === "observe" || e.button === 1 || e.button === 2) {
-    panning = true
-    canvas.classList.add("is-panning")
-    return
+  if (env) {
+    scene.remove(env.sky)
+    scene.remove(env.water)
+    scene.remove(env.sun)
+    scene.remove(env.hemi)
+    scene.remove(env.fill)
+    env = null
   }
 
-  painting = true
-  const world = screenToWorld(camera, canvas, e.clientX, e.clientY)
-  applyTool(state, WORLD_W, WORLD_H, tool, world.x, world.y)
-  refreshTerrain()
-})
+  field = createHeightField(seed)
+  if (!textures) textures = await loadTextures()
 
-canvas.addEventListener("pointermove", (e) => {
-  if (!started) return
-  if (panning) {
-    const dx = e.clientX - lastX
-    const dy = e.clientY - lastY
-    camera.x -= dx / camera.zoom
-    camera.y -= dy / camera.zoom
-    lastX = e.clientX
-    lastY = e.clientY
-    return
-  }
-  if (painting && (tool === "seed" || tool === "rain" || tool === "warm" || tool === "cool")) {
-    const world = screenToWorld(camera, canvas, e.clientX, e.clientY)
-    applyTool(state, WORLD_W, WORLD_H, tool, world.x, world.y)
-    refreshTerrain()
-  }
-})
+  const { mesh, material } = createTerrainMesh(field, textures)
+  terrainMat = material
+  worldRoot.add(mesh)
 
-canvas.addEventListener("pointerup", (e) => {
-  if (panning) {
-    panning = false
-    canvas.classList.remove("is-panning")
-  }
-  painting = false
-  canvas.releasePointerCapture(e.pointerId)
-})
+  env = createEnvironment(scene, renderer, field, textures.waterNormals)
+  scatterFoliage(worldRoot, field, textures.bark, textures.leaves)
+  animals = createFauna(worldRoot, field)
 
-canvas.addEventListener("contextmenu", (e) => e.preventDefault())
+  const spawn = findSpawn(field)
+  player.place(spawn.x, spawn.y, spawn.z, spawn.yaw)
+  timeOfDay = 7.5
 
-canvas.addEventListener(
-  "wheel",
-  (e) => {
-    e.preventDefault()
-    const before = screenToWorld(camera, canvas, e.clientX, e.clientY)
-    const factor = Math.exp(-e.deltaY * 0.0015)
-    camera.zoom = Math.min(28, Math.max(3.5, camera.zoom * factor))
-    const after = screenToWorld(camera, canvas, e.clientX, e.clientY)
-    camera.x += before.x - after.x
-    camera.y += before.y - after.y
-  },
-  { passive: false },
-)
+  await loadEnvMap()
 
-function refreshTerrain() {
-  terrainImage = createTerrainBitmap(state, WORLD_W, WORLD_H)
-  terrainCtx.putImageData(terrainImage, 0, 0)
+  ready = true
+  loaderEl.classList.add("hide")
+  statsEl.textContent = "Click Enter first person to look around"
 }
 
 function formatHour(t: number) {
@@ -244,37 +206,69 @@ function phaseName(t: number) {
   return "Dusk"
 }
 
-let last = performance.now()
-let uiTimer = 0
+player.bind({
+  onLock: () => {
+    shell.classList.add("playing")
+    splashEl.classList.add("hide")
+  },
+  onUnlock: () => {
+    shell.classList.remove("playing")
+    splashEl.classList.remove("hide")
+  },
+})
 
+enterBtn.addEventListener("click", () => {
+  if (!ready) return
+  player.lock()
+})
+
+newWorldBtn.addEventListener("click", () => {
+  void buildWorld((Math.random() * 1e9) | 0)
+})
+
+window.addEventListener("resize", () => {
+  camera.aspect = window.innerWidth / window.innerHeight
+  camera.updateProjectionMatrix()
+  renderer.setSize(window.innerWidth, window.innerHeight)
+})
+
+let last = performance.now()
 function frame(now: number) {
   const dt = Math.min(0.05, (now - last) / 1000)
   last = now
+  elapsed += dt
 
-  if (started) {
-    stepSimulation(state, WORLD_W, WORLD_H, dt)
-    terrainDirtyTimer += dt
-    if (terrainDirtyTimer > 0.75) {
-      terrainDirtyTimer = 0
-      refreshTerrain()
+  if (ready && env && terrainMat) {
+    // Keep the planet alive on the splash and in-play
+    timeOfDay = (timeOfDay + daySpeed * (player.controls.isLocked ? 1 : 0.45) * dt) % 24
+    if (player.controls.isLocked) {
+      player.update(dt, field)
+      updateFauna(animals, field, dt)
+    } else {
+      updateFauna(animals, field, dt * 0.35)
     }
+
+    env.update(timeOfDay, elapsed)
+    terrainMat.uniforms.sunDir.value.copy(env.sunDirection)
+    const elev = env.sunDirection.y
+    const day = THREE.MathUtils.smoothstep(elev, 0.02, 0.35)
+    terrainMat.uniforms.sunColor.value.setRGB(1.05, 0.88 + day * 0.12, 0.7 + day * 0.25)
+    terrainMat.uniforms.ambientColor.value.setRGB(0.42 + day * 0.2, 0.5 + day * 0.18, 0.62 + day * 0.15)
+    terrainMat.uniforms.exposure.value = 1.15 + day * 0.35
+
+    // Keep sun shadow camera near player
+    env.sun.target.position.copy(camera.position)
+    env.sun.target.updateMatrixWorld()
+    env.sun.position.copy(camera.position).addScaledVector(env.sunDirection, 120)
+
+    const ground = sampleHeight(field, camera.position.x, camera.position.z)
+    clockEl.textContent = formatHour(timeOfDay)
+    statsEl.textContent = `${phaseName(timeOfDay)} · altitude ${ground.toFixed(1)}m`
   }
 
-  renderFrame(ctx, terrainCanvas, state, camera, WORLD_W, WORLD_H, now)
-
-  uiTimer += dt
-  if (uiTimer > 0.25) {
-    uiTimer = 0
-    const counts = recount(state)
-    clockEl.textContent = formatHour(state.time)
-    const light = Math.round(dayBrightness(state.time) * 100)
-    statsEl.textContent = `${phaseName(state.time)} · ${light}% light · ${counts.grazers} grazers · ${counts.hunters} hunters · ${counts.fish} fish`
-  }
-
+  renderer.render(scene, camera)
   requestAnimationFrame(frame)
 }
 
 requestAnimationFrame(frame)
-
-// Fill the first viewport with the living map
-camera.zoom = fitZoom(1.12)
+void buildWorld()

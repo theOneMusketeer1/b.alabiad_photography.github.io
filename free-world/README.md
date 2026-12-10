@@ -1,10 +1,18 @@
 # Free World
 
-A living planet simulator. Procedural biomes, day and night, grazers, hunters, and fish — nudge weather and life, or just watch.
+First-person living planet simulator with ultra-realistic lighting, PBR terrain, ocean, sky, forests, and wildlife.
+
+## Controls
+
+- **Click Enter first person** — lock mouse look
+- **WASD** — walk
+- **Shift** — sprint
+- **Space** — jump
+- **Esc** — release mouse
+
+## Run
 
 ```bash
 npm install
 npm run dev
 ```
-
-Open the local URL Vite prints, then click **Enter the world**.
